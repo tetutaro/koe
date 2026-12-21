@@ -7,6 +7,10 @@ pub fn play_event(event_id: &str) {
     if let Ok(mut child) = std::process::Command::new("canberra-gtk-play")
         .arg("--id")
         .arg(event_id)
+        // Its errors (e.g. "Sound disabled" when GNOME event sounds are off)
+        // are not koe's and only mislead.
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
     {
         // Reap the child in a detached thread to prevent zombie accumulation.

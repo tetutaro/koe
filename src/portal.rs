@@ -406,15 +406,52 @@ pub async fn paste_text(text: &str, shortcut: WaylandPasteShortcut) -> Result<()
     result.context("pasting Wayland text")
 }
 
+/// Minimum gap between two `Activated` signals with no `Deactivated` in
+/// between for the second one to count as a new press. GNOME never sends
+/// `Deactivated` for a modifier-only shortcut such as `Alt_R`, so a repeated
+/// `Activated` is the only sign of the next press. The gap exceeds GNOME's
+/// default auto-repeat delay (500 ms) so holding a key does not toggle.
+const REPRESS_GAP_MS: u64 = 700;
+
 #[derive(Default)]
 struct ShortcutState {
     down: bool,
     recording: bool,
+    /// Portal timestamp (ms) of the last `Activated`, including ignored ones,
+    /// so continuous auto-repeat never opens a gap.
+    last_activated: Option<u64>,
+    /// Set once a new press arrived without a `Deactivated` for the last one.
+    release_missing: bool,
 }
 
 impl ShortcutState {
-    fn event(&mut self, mode: &HotkeyMode, pressed: bool) -> Option<HotkeyEvent> {
-        if self.down == pressed {
+    /// Turn a portal shortcut edge into a recording event.
+    ///
+    /// A press that follows another press with no release in between (GNOME
+    /// with a modifier-only shortcut) toggles recording in both modes: without
+    /// a release, push-to-talk could otherwise never stop.
+    fn event(&mut self, mode: &HotkeyMode, pressed: bool, timestamp: u64) -> Option<HotkeyEvent> {
+        if pressed {
+            let previous = self.last_activated.replace(timestamp);
+            if self.down {
+                let repressed =
+                    previous.is_some_and(|t| timestamp.saturating_sub(t) >= REPRESS_GAP_MS);
+                if !repressed {
+                    return None;
+                }
+                if !self.release_missing {
+                    self.release_missing = true;
+                    if *mode == HotkeyMode::PushToTalk {
+                        tracing::warn!(
+                            "The desktop does not report releasing the voice shortcut; \
+                             each press now starts or stops recording"
+                        );
+                    }
+                }
+                self.recording = !self.recording;
+                return Some(self.recording_event());
+            }
+        } else if !self.down {
             return None;
         }
         self.down = pressed;
@@ -424,16 +461,20 @@ impl ShortcutState {
             } else {
                 !self.recording
             };
-            Some(if self.recording {
-                HotkeyEvent::RecordStart
-            } else {
-                HotkeyEvent::RecordStop
-            })
+            Some(self.recording_event())
         } else if *mode == HotkeyMode::PushToTalk && self.recording {
             self.recording = false;
             Some(HotkeyEvent::RecordStop)
         } else {
             None
+        }
+    }
+
+    fn recording_event(&self) -> HotkeyEvent {
+        if self.recording {
+            HotkeyEvent::RecordStart
+        } else {
+            HotkeyEvent::RecordStop
         }
     }
 }
@@ -545,10 +586,10 @@ async fn shortcut_events(
     *ready = true;
     let mut state = ShortcutState::default();
     let reason = loop {
-        let pressed = tokio::select! {
+        let (pressed, timestamp) = tokio::select! {
             signal = signals.next() => match signal {
                 Some(Ok(message)) => match shortcut_signal(&message, &session_id) {
-                    Ok(Some(pressed)) => pressed,
+                    Ok(Some(edge)) => edge,
                     Ok(None) => continue,
                     Err(error) => break format!("invalid shortcut signal: {error}"),
                 },
@@ -559,7 +600,12 @@ async fn shortcut_events(
             _ = keyboard_closed.next() => break "the portal closed the keyboard session".to_string(),
             _ = owner_changed.next() => break "the portal service restarted".to_string(),
         };
-        if let Some(event) = state.event(mode, pressed) {
+        let event = state.event(mode, pressed, timestamp);
+        tracing::debug!(
+            "Wayland shortcut {} at {timestamp} ms -> {event:?}",
+            if pressed { "activated" } else { "deactivated" }
+        );
+        if let Some(event) = event {
             if sender.send(event).is_err() {
                 return Err(Permanent("recording event receiver disconnected".into()).into());
             }
@@ -644,20 +690,22 @@ async fn ordered_shortcut_signals(conn: &zbus::Connection) -> Result<zbus::Messa
     Ok(zbus::MessageStream::for_match_rule(rule, conn, std::num::NonZeroUsize::new(64)).await?)
 }
 
-fn shortcut_signal(message: &zbus::Message, session_id: &str) -> Result<Option<bool>> {
+/// Parse a GlobalShortcuts signal into (pressed, timestamp in ms) when it is
+/// for this session's shortcut.
+fn shortcut_signal(message: &zbus::Message, session_id: &str) -> Result<Option<(bool, u64)>> {
     let header = message.header();
     let pressed = match header.member().map(|member| member.as_str()) {
         Some("Activated") => true,
         Some("Deactivated") => false,
         _ => return Ok(None),
     };
-    let (session, shortcut, _timestamp, _options): (
+    let (session, shortcut, timestamp, _options): (
         zbus::OwnedObjectPath,
         String,
         u64,
         HashMap<String, zbus::OwnedVariant>,
     ) = message.body().deserialize()?;
-    Ok((session.as_str() == session_id && shortcut == SHORTCUT_ID).then_some(pressed))
+    Ok((session.as_str() == session_id && shortcut == SHORTCUT_ID).then_some((pressed, timestamp)))
 }
 
 #[cfg(test)]
@@ -802,7 +850,10 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            assert_eq!(shortcut_signal(&message, SESSION).unwrap(), Some(expected));
+            assert_eq!(
+                shortcut_signal(&message, SESSION).unwrap(),
+                Some((expected, 42))
+            );
         }
     }
 
@@ -834,8 +885,8 @@ mod tests {
             let mut state = ShortcutState::default();
             let mut events = Vec::new();
             while let Some(message) = signals.next().await {
-                if let Some(pressed) = shortcut_signal(&message, SESSION).unwrap() {
-                    if let Some(event) = state.event(&mode, pressed) {
+                if let Some((pressed, timestamp)) = shortcut_signal(&message, SESSION).unwrap() {
+                    if let Some(event) = state.event(&mode, pressed, timestamp) {
                         events.push(event);
                     }
                 }
@@ -860,7 +911,7 @@ mod tests {
         );
         assert_eq!(
             shortcut_signal(&signal("Deactivated", SESSION, SHORTCUT_ID), SESSION).unwrap(),
-            Some(false)
+            Some((false, 42))
         );
     }
     #[test]
@@ -984,28 +1035,94 @@ mod tests {
     fn push_to_talk_has_one_start_and_one_stop() {
         let mut state = ShortcutState::default();
         assert!(matches!(
-            state.event(&HotkeyMode::PushToTalk, true),
+            state.event(&HotkeyMode::PushToTalk, true, 0),
             Some(HotkeyEvent::RecordStart)
         ));
-        assert!(state.event(&HotkeyMode::PushToTalk, true).is_none());
+        assert!(state.event(&HotkeyMode::PushToTalk, true, 30).is_none());
         assert!(matches!(
-            state.event(&HotkeyMode::PushToTalk, false),
+            state.event(&HotkeyMode::PushToTalk, false, 300),
             Some(HotkeyEvent::RecordStop)
         ));
-        assert!(state.event(&HotkeyMode::PushToTalk, false).is_none());
+        assert!(state.event(&HotkeyMode::PushToTalk, false, 400).is_none());
     }
     #[test]
     fn toggle_changes_only_on_press_edges() {
         let mut state = ShortcutState::default();
         assert!(matches!(
-            state.event(&HotkeyMode::Toggle, true),
+            state.event(&HotkeyMode::Toggle, true, 0),
             Some(HotkeyEvent::RecordStart)
         ));
-        assert!(state.event(&HotkeyMode::Toggle, true).is_none());
-        assert!(state.event(&HotkeyMode::Toggle, false).is_none());
+        assert!(state.event(&HotkeyMode::Toggle, true, 30).is_none());
+        assert!(state.event(&HotkeyMode::Toggle, false, 100).is_none());
         assert!(matches!(
-            state.event(&HotkeyMode::Toggle, true),
+            state.event(&HotkeyMode::Toggle, true, 200),
             Some(HotkeyEvent::RecordStop)
         ));
+    }
+    #[test]
+    fn toggle_works_when_the_portal_never_sends_deactivated() {
+        // GNOME sends only Activated for a modifier-only shortcut (Alt_R).
+        let mut state = ShortcutState::default();
+        let mode = HotkeyMode::Toggle;
+        assert!(matches!(
+            state.event(&mode, true, 827_022),
+            Some(HotkeyEvent::RecordStart)
+        ));
+        assert!(matches!(
+            state.event(&mode, true, 828_949),
+            Some(HotkeyEvent::RecordStop)
+        ));
+        assert!(matches!(
+            state.event(&mode, true, 830_796),
+            Some(HotkeyEvent::RecordStart)
+        ));
+    }
+    #[test]
+    fn push_to_talk_stops_when_the_portal_never_sends_deactivated() {
+        let mut state = ShortcutState::default();
+        let mode = HotkeyMode::PushToTalk;
+        assert!(matches!(
+            state.event(&mode, true, 5_321_744),
+            Some(HotkeyEvent::RecordStart)
+        ));
+        assert!(matches!(
+            state.event(&mode, true, 5_326_374),
+            Some(HotkeyEvent::RecordStop)
+        ));
+        assert!(matches!(
+            state.event(&mode, true, 5_330_685),
+            Some(HotkeyEvent::RecordStart)
+        ));
+        assert!(state.release_missing);
+    }
+    #[test]
+    fn push_to_talk_ignores_auto_repeat_while_held() {
+        let mut state = ShortcutState::default();
+        let mode = HotkeyMode::PushToTalk;
+        assert!(matches!(
+            state.event(&mode, true, 0),
+            Some(HotkeyEvent::RecordStart)
+        ));
+        for t in (500..3500).step_by(30) {
+            assert!(state.event(&mode, true, t).is_none(), "repeat at {t} ms");
+        }
+        assert!(matches!(
+            state.event(&mode, false, 3600),
+            Some(HotkeyEvent::RecordStop)
+        ));
+    }
+    #[test]
+    fn toggle_ignores_auto_repeat_without_deactivated() {
+        let mut state = ShortcutState::default();
+        let mode = HotkeyMode::Toggle;
+        assert!(matches!(
+            state.event(&mode, true, 0),
+            Some(HotkeyEvent::RecordStart)
+        ));
+        // A held key repeating every 30 ms for 3 s never opens the gap.
+        for t in (500..3500).step_by(30) {
+            assert!(state.event(&mode, true, t).is_none(), "repeat at {t} ms");
+        }
+        assert!(state.recording);
     }
 }
