@@ -1006,6 +1006,9 @@ pub async fn run_daemon(mut config: config::Config, cli_no_context: bool) -> Res
             }
         }
 
+        if let Ok(ref event) = hotkey_event {
+            tracing::debug!("Hotkey event {event:?} in state {state}");
+        }
         match hotkey_event {
             Ok(hotkey::HotkeyEvent::RecordStart) => {
                 if state == AppState::MeetingRecording {
